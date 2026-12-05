@@ -19,7 +19,7 @@ process orders, trigger refunds and receive low-stock email alerts.
 ### Admin
 - Separate admin login (admin role enforced on every admin API call).
 - Inventory list/filter, create items, edit price/stock/threshold, quick stock adjustments.
-- Low-stock highlighting plus scheduled email alerts (node-cron).
+- Low-stock highlighting plus scheduled email alerts (node-cron in development, external cron in production).
 - Order list with status filter and pagination.
 - Status transitions: `placed → preparing → out-for-delivery → delivered`.
 - Cancel unpaid orders (ingredient stock restored exactly once).
@@ -33,8 +33,8 @@ process orders, trigger refunds and receive low-stock email alerts.
 | Backend   | Node.js, Express 5, MongoDB Atlas, Mongoose, ES Modules |
 | Auth      | JWT (httpOnly cookie), bcryptjs, role-based authorization |
 | Payments  | Razorpay test mode + development mock provider (server-side verification) |
-| Email     | Nodemailer (SMTP via env, Ethereal in development) |
-| Scheduling| node-cron (hourly low-stock checks by default) |
+| Email     | Resend HTTPS API (recommended) or Nodemailer SMTP; Ethereal in development |
+| Scheduling| In-process node-cron in development; protected external-cron endpoint in production |
 
 ## Project structure
 
@@ -62,11 +62,12 @@ WebDev-L3-PizzaDelivery/
 
 ## Prerequisites
 
-- Node.js 18+ (ES Modules)
+- Node.js 20.19+ or 22.12+ (Vite 8 requirement; Node 24 recommended)
 - A MongoDB replica set (MongoDB Atlas M0 works; standalone `mongod` does not because
   orders use transactions)
 - Optional for online payments: Razorpay test keys (`rzp_test_...`)
-- Optional for real email delivery: SMTP credentials; otherwise development uses Ethereal
+- Optional for real email delivery: Resend API key (recommended on Render Free) or SMTP
+  credentials; otherwise development uses Ethereal
 
 ## Setup
 
@@ -89,8 +90,13 @@ NODE_ENV=development
 Optional but recommended:
 
 ```env
+CLIENT_URL=http://localhost:5173
+
 RAZORPAY_KEY_ID=rzp_test_...
 RAZORPAY_KEY_SECRET=...
+
+RESEND_API_KEY=<resend-api-key>
+FROM_EMAIL=no-reply@your-verified-domain.com
 
 ADMIN_NAME=Pizza Admin
 ADMIN_EMAIL=admin@pizzadelivery.dev
@@ -99,6 +105,7 @@ ADMIN_PASSWORD=<strong-password>
 LOW_STOCK_EMAIL=owner@example.com
 LOW_STOCK_CRON=0 * * * *
 LOW_STOCK_ALERTS=true
+LOW_STOCK_CRON_SECRET=<long-random-secret>
 ```
 
 Seed the catalog/inventory and the admin account:
@@ -136,6 +143,47 @@ Build and lint:
 npm run build
 npm run lint
 ```
+
+## Deployment
+
+### Frontend: Vercel
+
+- Root directory: `client`
+- Build command: `npm run build`
+- Output directory: `dist`
+- Environment variable: `BACKEND_URL=https://<your-render-service>.onrender.com`
+  (no trailing slash)
+- `client/vercel.json` proxies `/api/*` to the Render backend and serves the SPA fallback.
+
+### Backend: Render
+
+- Root directory: `server`
+- Build command: `npm install`
+- Start command: `npm start`
+- Required environment:
+  - `NODE_ENV=production`
+  - `MONGODB_URI`
+  - `JWT_SECRET`
+  - `CLIENT_URL=https://<your-vercel-app>.vercel.app`
+  - `RESEND_API_KEY` and a verified `FROM_EMAIL`
+  - `LOW_STOCK_EMAIL`
+  - `LOW_STOCK_CRON_SECRET`
+- Do not use `PAYMENT_PROVIDER=mock` in production. Add Razorpay test keys or leave
+  payments disabled.
+- Render Free blocks outbound SMTP ports; use Resend or another HTTPS email API.
+- The in-process low-stock cron is disabled in production.
+
+### Low-stock scheduler
+
+Call the protected endpoint hourly from an external scheduler:
+
+```http
+POST https://<your-render-service>.onrender.com/api/internal/check-low-stock
+x-cron-secret: <LOW_STOCK_CRON_SECRET>
+```
+
+The endpoint reuses the existing low-stock check and stores the last alert signature in
+MongoDB, so unchanged low stock is not emailed again within the 6-hour repeat window.
 
 ## Routes
 
@@ -198,8 +246,11 @@ email, resend cooldown, unavailable database, and unexpected server errors.
 
 ### Admin orders (admin role)
 - `GET /admin/orders?status=placed&page=1&limit=20`
-- `PATCH /admin/orders/:id/status` — `{ "status": "preparing" }`
-- `POST /admin/orders/:id/refund` — full refund + cancellation for paid orders (Razorpay or dev mock)
+- `PATCH /admin/orders/:id/status` �?" `{ "status": "preparing" }`
+- `POST /admin/orders/:id/refund` �?" full refund + cancellation for paid orders (Razorpay or dev mock)
+
+### Internal
+- `POST /internal/check-low-stock` �?" requires `LOW_STOCK_CRON_SECRET`; runs the low-stock check
 
 ## Business rules and safety
 
@@ -220,8 +271,10 @@ email, resend cooldown, unavailable database, and unexpected server errors.
 - Razorpay works in test mode only; set real `rzp_test_` keys in `server/.env`. Without keys,
   Razorpay payment endpoints return `503`. A development-only mock provider is available with
   `PAYMENT_PROVIDER=mock`; it stores transaction state in memory and is disabled in production.
-- Low-stock emails require a recipient (`LOW_STOCK_EMAIL` or `ADMIN_EMAIL`) and, in
-  production, SMTP credentials.
+- Low-stock emails require a recipient (`LOW_STOCK_EMAIL` or `ADMIN_EMAIL`) and a working
+  email provider (Resend or SMTP). Render Free cannot use SMTP; use Resend.
+- Production low-stock checks require an external scheduler calling
+  `POST /api/internal/check-low-stock` with `LOW_STOCK_CRON_SECRET`.
 - No payment webhook; payment success is recorded by the client-facing verify endpoint.
 - No order status history/audit log.
 - Predefined pizzas have no recipe/BOM, so ordering a pizza does not deduct ingredients.

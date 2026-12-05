@@ -1,11 +1,11 @@
 import cron from 'node-cron';
 import InventoryItem from '../Models/InventoryItem.js';
+import SystemState from '../Models/SystemState.js';
 import { sendEmail } from '../Services/emailService.js';
 
 const REPEAT_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const ALERT_STATE_KEY = 'lowStockAlert';
 
-let lastSignature = null;
-let lastAlertAt = 0;
 let running = false;
 
 function alertRecipient() {
@@ -58,6 +58,43 @@ function buildHtml(items) {
     </div>`;
 }
 
+export function shouldEmailAlert({
+  signature,
+  lastSignature,
+  lastAlertAt,
+  force = false,
+  now = Date.now(),
+}) {
+  return (
+    force ||
+    signature !== lastSignature ||
+    now - lastAlertAt > REPEAT_INTERVAL_MS
+  );
+}
+
+async function loadAlertState() {
+  const state = await SystemState.findOne({ key: ALERT_STATE_KEY }).lean();
+  return {
+    lastSignature:
+      typeof state?.value?.lastSignature === 'string' ? state.value.lastSignature : '',
+    lastAlertAt: Number(state?.value?.lastAlertAt) || 0,
+  };
+}
+
+async function saveAlertState(lastSignature, lastAlertAt) {
+  try {
+    await SystemState.findOneAndUpdate(
+      { key: ALERT_STATE_KEY },
+      { $set: { value: { lastSignature, lastAlertAt } } },
+      { upsert: true, returnDocument: 'after' }
+    );
+    return true;
+  } catch (err) {
+    console.error('Low-stock alert state could not be saved:', err.message);
+    return false;
+  }
+}
+
 export async function runLowStockCheck({ force = false } = {}) {
   if (running) {
     return { skipped: true, reason: 'check already running' };
@@ -65,6 +102,7 @@ export async function runLowStockCheck({ force = false } = {}) {
 
   running = true;
   try {
+    const state = await loadAlertState();
     const items = await InventoryItem.find({
       $expr: {
         $lte: ['$stock', { $ifNull: ['$lowStockThreshold', 10] }],
@@ -72,15 +110,21 @@ export async function runLowStockCheck({ force = false } = {}) {
     }).sort({ stock: 1, name: 1 });
 
     if (items.length === 0) {
-      lastSignature = '';
+      if (state.lastSignature !== '') {
+        await saveAlertState('', state.lastAlertAt);
+      }
       return { lowStock: 0, emailed: false };
     }
 
     const signature = items
       .map((item) => `${item._id}:${item.stock}`)
       .join('|');
-    const shouldEmail =
-      force || signature !== lastSignature || Date.now() - lastAlertAt > REPEAT_INTERVAL_MS;
+    const shouldEmail = shouldEmailAlert({
+      signature,
+      lastSignature: state.lastSignature,
+      lastAlertAt: state.lastAlertAt,
+      force,
+    });
 
     if (!shouldEmail) {
       return { lowStock: items.length, emailed: false, reason: 'no change since last alert' };
@@ -88,11 +132,16 @@ export async function runLowStockCheck({ force = false } = {}) {
 
     const to = alertRecipient();
     if (!to) {
-      lastSignature = signature;
+      const stateSaved = await saveAlertState(signature, state.lastAlertAt);
       console.warn(
         'Low stock alert skipped: set LOW_STOCK_EMAIL or ADMIN_EMAIL to receive alerts.'
       );
-      return { lowStock: items.length, emailed: false, reason: 'no recipient configured' };
+      return {
+        lowStock: items.length,
+        emailed: false,
+        reason: 'no recipient configured',
+        stateSaved,
+      };
     }
 
     await sendEmail({
@@ -101,9 +150,8 @@ export async function runLowStockCheck({ force = false } = {}) {
       html: buildHtml(items),
     });
 
-    lastSignature = signature;
-    lastAlertAt = Date.now();
-    return { lowStock: items.length, emailed: true };
+    const stateSaved = await saveAlertState(signature, Date.now());
+    return { lowStock: items.length, emailed: true, stateSaved };
   } finally {
     running = false;
   }
@@ -112,6 +160,13 @@ export async function runLowStockCheck({ force = false } = {}) {
 export function startLowStockJob() {
   if (process.env.LOW_STOCK_ALERTS === 'false') {
     console.log('Low-stock alerts disabled (LOW_STOCK_ALERTS=false)');
+    return null;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    console.log(
+      'In-process low-stock cron disabled in production; use POST /api/internal/check-low-stock.'
+    );
     return null;
   }
 

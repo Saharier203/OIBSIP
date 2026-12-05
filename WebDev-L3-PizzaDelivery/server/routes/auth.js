@@ -15,6 +15,12 @@ function normalizeEmail(value) {
   return typeof value === 'string' ? value.trim().toLowerCase() : '';
 }
 
+function clientBaseUrl() {
+  return (process.env.CLIENT_URL || 'http://localhost:5173')
+    .split(',')[0]
+    .trim();
+}
+
 function isDuplicateKeyError(err) {
   return err?.code === 11000;
 }
@@ -60,7 +66,7 @@ function markResend(email) {
 }
 
 async function sendVerificationEmail(user, token) {
-  const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
+  const clientUrl = clientBaseUrl();
   const verifyUrl = `${clientUrl}/verify-email?token=${encodeURIComponent(token)}`;
 
   try {
@@ -334,7 +340,7 @@ router.post('/forgot-password', async (req, res) => {
     const resetToken = user.generatePasswordResetToken();
     await user.save();
 
-    const clientUrl = process.env.CLIENT_URL || 'http://localhost:5173';
+    const clientUrl = clientBaseUrl();
     const resetUrl = `${clientUrl}/reset-password?token=${resetToken}`;
 
     if (process.env.NODE_ENV !== 'production') {

@@ -8,6 +8,7 @@ import catalogRoutes from './routes/catalog.js';
 import orderRoutes from './routes/orders.js';
 import adminOrderRoutes from './routes/adminOrders.js';
 import adminInventoryRoutes from './routes/adminInventory.js';
+import internalRoutes from './routes/internal.js';
 import { requireAuth } from './middleware/auth.js';
 import { connectDB } from './config/db.js';
 import { startLowStockJob } from './jobs/lowStockAlert.js';
@@ -28,11 +29,26 @@ try {
 app.use(express.json());
 app.use(cookieParser());
 
-// Enable CORS for the Vite dev server (any localhost port) with credentials.
-// Using a regex so the backend keeps working when Vite falls back to 5174/5175
-// because an earlier port is already in use.
+// Allow the Vite dev server on any localhost port plus any explicit
+// CLIENT_URL origins (comma-separated) for direct cross-origin deployments.
+const allowedOrigins = new Set(
+  (process.env.CLIENT_URL || '')
+    .split(',')
+    .map((origin) => origin.trim())
+    .filter(Boolean)
+);
+
 app.use(cors({
-  origin: /^http:\/\/localhost:\d+$/,
+  origin(origin, callback) {
+    if (
+      !origin ||
+      /^http:\/\/localhost:\d+$/.test(origin) ||
+      allowedOrigins.has(origin)
+    ) {
+      return callback(null, true);
+    }
+    return callback(null, false);
+  },
   credentials: true,
 }));
 
@@ -55,6 +71,9 @@ app.use('/api/admin/orders', adminOrderRoutes);
 
 // --- Admin inventory routes ---
 app.use('/api/admin/inventory', adminInventoryRoutes);
+
+// --- Internal scheduler routes (secret token) ---
+app.use('/api/internal', internalRoutes);
 
 // --- Protected example route (demo) ---
 app.get('/api/protected', requireAuth, (req, res) => {
