@@ -1,42 +1,30 @@
-# Pizza Delivery
+# Pizza Delivery — Client
 
-A full-stack pizza ordering web application with a customer storefront and an admin dashboard.
+React + Vite + Tailwind CSS storefront and admin dashboard. The full project
+documentation (setup, environment variables, API summary and limitations) is in
+[`../README.md`](../README.md).
 
-## Tech stack
+## Run
 
-- Frontend: React, Vite, React Router, Tailwind CSS, Axios
-- Backend: Node.js, Express, MongoDB (Mongoose)
-- Auth: JWT stored in httpOnly cookies, bcrypt password hashing
-- Payments: Razorpay (test mode)
-- Email: Nodemailer
-
-## Project structure
-
-- `client/` — React storefront and admin UI
-- `server/` — Express REST API
-
-## Running locally
-
-### Server
-
-```
-cd server
+```powershell
 npm install
-# create server/.env with MONGODB_URI, JWT_SECRET, etc. (see ../.env.example)
-npm run seed        # seed catalog + inventory (idempotent)
-npm run seed:admin  # create the admin account from ADMIN_* env vars
-npm run dev         # starts the API on http://localhost:5000
+npm run dev
 ```
 
-### Client
+Vite serves the app and proxies `/api` requests to `http://localhost:5000`, so start the
+server first.
 
+## Build and lint
+
+```powershell
+npm run build
+npm run lint
 ```
-cd client
-npm install
-npm run dev         # starts Vite (proxies /api to http://localhost:5000)
-```
 
-## Notes
+## Main routes
 
-- Payment endpoints require Razorpay test keys in `server/.env`.
-- Never commit real secrets; use the `.env.example` placeholders as a template.
+- Customer: `/`, `/menu`, `/build`, `/cart`, `/login`, `/register`, `/forgot-password`, `/reset-password`, `/verify-email`, `/orders/my`
+- Admin: `/admin/login`, `/admin/orders`, `/admin/inventory`
+
+Authentication and cart state are provided by `src/context/AuthContext.jsx` and
+`src/context/CartContext.jsx`. The Razorpay Checkout helper is in `src/utils/checkout.js`.

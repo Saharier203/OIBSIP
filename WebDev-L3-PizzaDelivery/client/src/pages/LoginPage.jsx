@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { Link, useNavigate, useSearchParams } from 'react-router-dom';
+import { LogIn } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 
 export default function LoginPage() {
@@ -76,13 +77,22 @@ export default function LoginPage() {
               placeholder="••••••••"
             />
           </div>
+          <div className="flex items-center justify-between text-sm">
+            <Link to="/forgot-password" className="text-primary font-medium hover:underline">
+              Forgot password?
+            </Link>
+            <Link to="/admin/login" className="text-muted hover:text-primary">
+              Admin login
+            </Link>
+          </div>
           <button
             type="submit"
             disabled={loading}
-            className="w-full bg-primary text-white font-semibold py-2.5 rounded-lg hover:bg-primary/90 disabled:opacity-60 transition-colors"
-          >
-            {loading ? 'Logging in...' : 'Log in'}
-          </button>
+          className="inline-flex w-full items-center justify-center gap-2 bg-primary text-white font-semibold py-2.5 rounded-lg hover:bg-primary/90 disabled:opacity-60 transition-colors"
+        >
+          <LogIn className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+          {loading ? 'Logging in...' : 'Log in'}
+        </button>
         </form>
 
         <p className="text-sm text-muted mt-6 text-center">

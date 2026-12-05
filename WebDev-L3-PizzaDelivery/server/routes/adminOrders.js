@@ -1,9 +1,20 @@
 import express from 'express';
 import mongoose from 'mongoose';
 import Order, { ORDER_STATUSES } from '../Models/Order.js';
-import InventoryItem from '../Models/InventoryItem.js';
+import { restoreIngredientStock } from '../Services/orderStock.js';
 import { requireAuth, requireAdmin } from '../middleware/auth.js';
-import { razorpayService, PaymentConfigError } from '../Services/razorpayService.js';
+import { getPaymentProvider } from '../Services/payments/index.js';
+import {
+  PaymentConfigError,
+  PaymentGatewayError,
+  PaymentVerificationError,
+} from '../Services/payments/provider.js';
+import {
+  getProviderOrderId,
+  getProviderPaymentId,
+  getProviderRefundId,
+  setProviderIdFields,
+} from '../Services/payments/orderFields.js';
 
 const router = express.Router();
 
@@ -83,6 +94,9 @@ function isRefundableStatus(status) {
 }
 
 function refundEligibilityError(order) {
+  const providerPaymentId = getProviderPaymentId(order);
+  const providerOrderId = getProviderOrderId(order);
+
   if (order.status === 'cancelled') {
     return 'Cancelled orders cannot be refunded';
   }
@@ -96,10 +110,10 @@ function refundEligibilityError(order) {
     return 'Only paid orders can be refunded';
   }
   if (
-    typeof order.razorpayPaymentId !== 'string' ||
-    !order.razorpayPaymentId.trim() ||
-    typeof order.razorpayOrderId !== 'string' ||
-    !order.razorpayOrderId.trim() ||
+    typeof providerPaymentId !== 'string' ||
+    !providerPaymentId.trim() ||
+    typeof providerOrderId !== 'string' ||
+    !providerOrderId.trim() ||
     !Number.isSafeInteger(order.paymentAmount) ||
     order.paymentAmount < 1 ||
     typeof order.paymentCurrency !== 'string' ||
@@ -113,8 +127,8 @@ function refundEligibilityError(order) {
 function paymentMatchesOrder(order, payment) {
   return (
     payment &&
-    payment.id === order.razorpayPaymentId &&
-    payment.order_id === order.razorpayOrderId &&
+    payment.id === getProviderPaymentId(order) &&
+    payment.order_id === getProviderOrderId(order) &&
     Number(payment.amount) === order.paymentAmount &&
     payment.currency === order.paymentCurrency
   );
@@ -125,7 +139,7 @@ function refundMatchesOrder(order, refund) {
     refund &&
     typeof refund.id === 'string' &&
     refund.id.trim() &&
-    refund.payment_id === order.razorpayPaymentId &&
+    refund.payment_id === getProviderPaymentId(order) &&
     Number(refund.amount) === order.paymentAmount &&
     refund.currency === order.paymentCurrency
   );
@@ -152,7 +166,7 @@ function refundStatusForStorage(status) {
   return 'processing';
 }
 
-async function recordRefund(orderId, refund) {
+async function recordRefund(orderId, refund, providerName) {
   try {
     await Order.updateOne(
       {
@@ -162,7 +176,7 @@ async function recordRefund(orderId, refund) {
       },
       {
         $set: {
-          razorpayRefundId: refund.id,
+          ...setProviderIdFields(providerName, 'Refund', refund.id),
           refundAmount: refund.amount,
           refundStatus: refundStatusForStorage(refund.status),
         },
@@ -173,13 +187,13 @@ async function recordRefund(orderId, refund) {
   }
 }
 
-async function markRefundFailed(orderId, refund) {
+async function markRefundFailed(orderId, refund, providerName) {
   const update = {
     refundStatus: 'failed',
     refundInitiatedAt: null,
   };
   if (refund?.id) {
-    update.razorpayRefundId = refund.id;
+    Object.assign(update, setProviderIdFields(providerName, 'Refund', refund.id));
     update.refundAmount = refund.amount;
   }
 
@@ -197,11 +211,13 @@ async function markRefundFailed(orderId, refund) {
   }
 }
 
-async function findExistingRefund(order) {
-  if (order.razorpayRefundId) {
-    const refund = await razorpayService.fetchRefund(
-      order.razorpayPaymentId,
-      order.razorpayRefundId
+async function findExistingRefund(order, provider) {
+  const providerRefundId = getProviderRefundId(order);
+
+  if (providerRefundId) {
+    const refund = await provider.fetchRefund(
+      getProviderPaymentId(order),
+      providerRefundId
     );
     if (!refundMatchesOrder(order, refund)) {
       throw new AdminOrderError(502, 'Stored refund does not match this order');
@@ -209,11 +225,11 @@ async function findExistingRefund(order) {
     return refund;
   }
 
-  const refunds = await razorpayService.fetchRefundsForPayment(order.razorpayPaymentId);
+  const refunds = await provider.fetchRefundsForPayment(getProviderPaymentId(order));
   return fullRefundForOrder(order, refunds);
 }
 
-async function claimRefund(orderId) {
+async function claimRefund(orderId, providerName) {
   return Order.findOneAndUpdate(
     {
       _id: orderId,
@@ -228,7 +244,7 @@ async function claimRefund(orderId) {
       $set: {
         refundStatus: 'processing',
         refundInitiatedAt: new Date(),
-        razorpayRefundId: null,
+        ...setProviderIdFields(providerName, 'Refund', null),
         refundAmount: null,
         refundedAt: null,
       },
@@ -245,8 +261,8 @@ function refundClaimIsStale(value) {
   return !Number.isFinite(time) || Date.now() - time > REFUND_CLAIM_TIMEOUT_MS;
 }
 
-async function claimOrRecoverRefund(orderId) {
-  const claimed = await claimRefund(orderId);
+async function claimOrRecoverRefund(orderId, providerName) {
+  const claimed = await claimRefund(orderId, providerName);
   if (claimed) {
     return { order: claimed, claimed: true };
   }
@@ -267,7 +283,7 @@ async function claimOrRecoverRefund(orderId) {
 
   if (
     current.refundStatus === 'processing' &&
-    !current.razorpayRefundId &&
+    !getProviderRefundId(current) &&
     refundClaimIsStale(current.refundInitiatedAt)
   ) {
     const reset = await Order.findOneAndUpdate(
@@ -275,14 +291,14 @@ async function claimOrRecoverRefund(orderId) {
         _id: current._id,
         paymentStatus: 'paid',
         refundStatus: 'processing',
-        razorpayRefundId: null,
+        ...setProviderIdFields(providerName, 'Refund', null),
         refundInitiatedAt: current.refundInitiatedAt ?? null,
       },
       { $set: { refundStatus: 'none', refundInitiatedAt: null } },
       { returnDocument: 'after' }
     );
     if (reset) {
-      const retried = await claimRefund(orderId);
+      const retried = await claimRefund(orderId, providerName);
       if (retried) {
         return { order: retried, claimed: true };
       }
@@ -292,7 +308,7 @@ async function claimOrRecoverRefund(orderId) {
   return { order: current, claimed: false };
 }
 
-async function finalizeRefund(orderId, refund) {
+async function finalizeRefund(orderId, refund, providerName) {
   let session;
   try {
     session = await mongoose.startSession();
@@ -312,9 +328,10 @@ async function finalizeRefund(orderId, refund) {
         throw new AdminOrderError(409, 'Only orders that can be cancelled can be refunded');
       }
 
-      const hasStoredRefund = order.razorpayRefundId === refund.id;
+      const storedRefundId = getProviderRefundId(order);
+      const hasStoredRefund = storedRefundId === refund.id;
       const canAdoptRefund =
-        !order.razorpayRefundId && ['processing', 'pending'].includes(order.refundStatus);
+        !storedRefundId && ['processing', 'pending'].includes(order.refundStatus);
       if (!hasStoredRefund && !canAdoptRefund) {
         throw new AdminOrderError(409, 'Refund state changed; please retry');
       }
@@ -325,9 +342,9 @@ async function finalizeRefund(orderId, refund) {
           status: order.status,
           paymentStatus: 'paid',
           $or: [
-            { razorpayRefundId: refund.id },
+            { providerRefundId: refund.id },
             {
-              razorpayRefundId: null,
+              providerRefundId: null,
               refundStatus: { $in: ['processing', 'pending'] },
             },
           ],
@@ -337,7 +354,7 @@ async function finalizeRefund(orderId, refund) {
             status: 'cancelled',
             paymentStatus: 'refunded',
             refundStatus: 'processed',
-            razorpayRefundId: refund.id,
+            ...setProviderIdFields(providerName, 'Refund', refund.id),
             refundAmount: refund.amount,
             refundedAt: new Date(),
             refundInitiatedAt: null,
@@ -350,7 +367,11 @@ async function finalizeRefund(orderId, refund) {
         throw new AdminOrderError(409, 'Order state changed; please retry');
       }
 
-      await restoreIngredientStock(order, session);
+      await restoreIngredientStock(
+        order,
+        session,
+        (status, message) => new AdminOrderError(status, message)
+      );
       return updated;
     });
   } finally {
@@ -360,49 +381,6 @@ async function finalizeRefund(orderId, refund) {
       } catch (err) {
         console.error('Refund session cleanup error:', err);
       }
-    }
-  }
-}
-
-async function restoreIngredientStock(order, session) {
-  const quantities = new Map();
-
-  for (const line of order.items) {
-    if (line.itemType !== 'ingredient') {
-      continue;
-    }
-    if (!line.itemId || !mongoose.isValidObjectId(line.itemId)) {
-      throw new AdminOrderError(409, `Cannot cancel order: invalid inventory reference for "${line.name}"`);
-    }
-    if (!Number.isSafeInteger(line.quantity) || line.quantity < 1) {
-      throw new AdminOrderError(409, `Cannot cancel order: invalid ingredient quantity for "${line.name}"`);
-    }
-
-    const key = line.itemId.toString();
-    const existing = quantities.get(key);
-    if (existing) {
-      existing.quantity += line.quantity;
-    } else {
-      quantities.set(key, {
-        id: line.itemId,
-        name: line.name,
-        quantity: line.quantity,
-      });
-    }
-  }
-
-  for (const item of quantities.values()) {
-    const updated = await InventoryItem.findOneAndUpdate(
-      { _id: item.id },
-      { $inc: { stock: item.quantity } },
-      { returnDocument: 'after', session }
-    );
-
-    if (!updated) {
-      throw new AdminOrderError(409, `Cannot cancel order: inventory item "${item.name}" no longer exists`);
-    }
-    if (!Number.isFinite(updated.stock)) {
-      throw new AdminOrderError(409, `Cannot cancel order: inventory item "${item.name}" has invalid stock`);
     }
   }
 }
@@ -496,7 +474,11 @@ router.patch('/:id/status', async (req, res) => {
       }
 
       if (nextStatus === 'cancelled') {
-        await restoreIngredientStock(order, session);
+        await restoreIngredientStock(
+          order,
+          session,
+          (status, message) => new AdminOrderError(status, message)
+        );
       }
 
       return updated;
@@ -528,14 +510,26 @@ router.post('/:id/refund', async (req, res) => {
   if (!mongoose.isValidObjectId(id)) {
     return res.status(400).json({ error: 'Invalid order id' });
   }
-  if (!razorpayService.isConfigured()) {
-    return res.status(503).json({ error: 'Payment service is not configured' });
-  }
 
   try {
     const order = await Order.findById(id);
     if (!order) {
       return res.status(404).json({ error: 'Order not found' });
+    }
+
+    let provider;
+    try {
+      provider = getPaymentProvider(order.paymentProvider || 'razorpay');
+    } catch (err) {
+      if (err instanceof PaymentConfigError) {
+        return res.status(503).json({ error: 'Payment service is not configured' });
+      }
+      console.error('Payment provider selection error:', err);
+      return res.status(500).json({ error: 'Internal server error' });
+    }
+
+    if (!provider.isConfigured()) {
+      return res.status(503).json({ error: 'Payment service is not configured' });
     }
 
     const eligibilityError = refundEligibilityError(order);
@@ -545,12 +539,19 @@ router.post('/:id/refund', async (req, res) => {
 
     let payment;
     try {
-      payment = await razorpayService.fetchPayment(order.razorpayPaymentId);
+      payment = await provider.fetchPayment(getProviderPaymentId(order));
     } catch (err) {
       if (err instanceof PaymentConfigError) {
         return res.status(503).json({ error: 'Payment service is not configured' });
       }
-      console.error('Razorpay payment fetch error:', err);
+      if (err instanceof PaymentGatewayError) {
+        console.error('Payment fetch error:', err);
+        if (err.status === 400 || err.status === 404) {
+          return res.status(409).json({ error: 'Stored payment could not be found' });
+        }
+        return res.status(502).json({ error: 'Payment service unavailable' });
+      }
+      console.error('Payment fetch error:', err);
       const statusCode = err?.statusCode ?? err?.status_code;
       if (statusCode === 400 || statusCode === 404) {
         return res.status(409).json({ error: 'Stored payment could not be found' });
@@ -577,11 +578,11 @@ router.post('/:id/refund', async (req, res) => {
       payment.refund_status === 'full' ||
       amountRefunded >= order.paymentAmount;
 
-    const { order: refundOrder, claimed } = await claimOrRecoverRefund(id);
+    const { order: refundOrder, claimed } = await claimOrRecoverRefund(id, provider.name);
 
     let refund;
     try {
-      refund = await findExistingRefund(refundOrder);
+      refund = await findExistingRefund(refundOrder, provider);
     } catch (err) {
       if (err instanceof PaymentConfigError) {
         return res.status(503).json({ error: 'Payment service is not configured' });
@@ -604,7 +605,7 @@ router.post('/:id/refund', async (req, res) => {
       }
 
       try {
-        refund = await razorpayService.refundPayment(refundOrder.razorpayPaymentId, {
+        refund = await provider.refundPayment(getProviderPaymentId(refundOrder), {
           amount: refundOrder.paymentAmount,
           speed: 'optimum',
           notes: {
@@ -614,14 +615,14 @@ router.post('/:id/refund', async (req, res) => {
         });
       } catch (err) {
         if (err instanceof PaymentConfigError) {
-          await markRefundFailed(refundOrder._id);
+          await markRefundFailed(refundOrder._id, undefined, provider.name);
           return res.status(503).json({ error: 'Payment service is not configured' });
         }
-        console.error('Razorpay refund creation error:', err);
+        console.error('Refund creation error:', err);
 
         let existingRefund = null;
         try {
-          existingRefund = await findExistingRefund(refundOrder);
+          existingRefund = await findExistingRefund(refundOrder, provider);
         } catch (lookupErr) {
           if (lookupErr instanceof PaymentConfigError) {
             return res.status(503).json({ error: 'Payment service is not configured' });
@@ -635,24 +636,27 @@ router.post('/:id/refund', async (req, res) => {
         if (existingRefund) {
           refund = existingRefund;
         } else {
-          const statusCode = err?.statusCode ?? err?.status_code;
+          const statusCode =
+            err instanceof PaymentGatewayError
+              ? err.status
+              : (err?.statusCode ?? err?.status_code);
           if (Number.isFinite(statusCode) && statusCode >= 400 && statusCode < 500) {
-            await markRefundFailed(refundOrder._id);
+            await markRefundFailed(refundOrder._id, undefined, provider.name);
           }
           return res.status(502).json({ error: 'Refund could not be created' });
         }
       }
 
       if (!refundMatchesOrder(refundOrder, refund)) {
-        console.error('Razorpay refund response validation failed');
+        console.error('Payment provider refund response validation failed');
         return res.status(502).json({ error: 'Payment service returned an invalid refund' });
       }
     }
 
-    await recordRefund(refundOrder._id, refund);
+    await recordRefund(refundOrder._id, refund, provider.name);
 
     if (refund.status === 'failed') {
-      await markRefundFailed(refundOrder._id, refund);
+      await markRefundFailed(refundOrder._id, refund, provider.name);
       return res.status(502).json({ error: 'Refund failed' });
     }
     if (refund.status === 'pending') {
@@ -667,7 +671,7 @@ router.post('/:id/refund', async (req, res) => {
     }
 
     try {
-      const updated = await finalizeRefund(refundOrder._id, refund);
+      const updated = await finalizeRefund(refundOrder._id, refund, provider.name);
       return res.json(updated);
     } catch (err) {
       if (err instanceof AdminOrderError) {
@@ -687,6 +691,12 @@ router.post('/:id/refund', async (req, res) => {
     }
     if (err instanceof AdminOrderError) {
       return res.status(err.status).json({ error: err.message });
+    }
+    if (err instanceof PaymentVerificationError) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
+    if (err instanceof PaymentGatewayError) {
+      return res.status(err.status || 502).json({ error: err.message });
     }
     console.error('Admin refund error:', err);
     return res.status(500).json({ error: 'Internal server error' });

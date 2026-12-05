@@ -8,7 +8,8 @@
     "start": "node index.js",
     "seed": "node scripts/seed.js",
     "seed:admin": "node scripts/seedAdmin.js",
-    "test": "echo \"Error: no test specified\" && exit 1"
+    "check:stock": "node scripts/checkLowStock.js",
+    "test": "node --test"
   },
   "keywords": [],
   "author": "",
@@ -22,6 +23,7 @@
     "express": "^5.3.0",
     "jsonwebtoken": "^9.0.3",
     "mongoose": "^9.12.2",
+    "node-cron": "^4.6.0",
     "nodemailer": "^10.6.1",
     "razorpay": "^2.9.8"
   }

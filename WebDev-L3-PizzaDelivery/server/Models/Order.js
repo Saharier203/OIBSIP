@@ -12,6 +12,8 @@ export const ORDER_ITEM_TYPES = ['pizza', 'ingredient'];
 
 export const PAYMENT_STATUSES = ['pending', 'paid', 'failed', 'refunded'];
 
+export const PAYMENT_PROVIDERS = ['razorpay', 'mock', 'bkash'];
+
 export const REFUND_STATUSES = ['none', 'processing', 'pending', 'processed', 'failed'];
 
 export const MAX_ORDER_ITEMS = 50;
@@ -133,6 +135,26 @@ const orderSchema = new Schema(
       enum: PAYMENT_STATUSES,
       default: 'pending',
       index: true,
+    },
+    paymentProvider: {
+      type: String,
+      enum: PAYMENT_PROVIDERS,
+      default: null,
+    },
+    providerOrderId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    providerPaymentId: {
+      type: String,
+      default: null,
+      trim: true,
+    },
+    providerRefundId: {
+      type: String,
+      default: null,
+      trim: true,
     },
     razorpayOrderId: {
       type: String,

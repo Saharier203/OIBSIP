@@ -16,12 +16,13 @@ const userSchema = new Schema(
       unique: true,
       lowercase: true,
       trim: true,
-      match: [/^\w+([.-]?\w+)*@\w+([.-]?\w+)*(\.\w{2,3})$/, 'Please fill a valid email address'],
+      match: [/^[^\s@]+@[^\s@]+\.[^\s@]+$/, 'Please enter a valid email address'],
     },
     password: {
       type: String,
       required: [true, 'Password is required'],
       minLength: [6, 'Password must be at least 6 characters'],
+      maxLength: [128, 'Password must be 128 characters or fewer'],
       select: false,
     },
     role: {

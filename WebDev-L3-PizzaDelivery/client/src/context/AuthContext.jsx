@@ -36,10 +36,25 @@ export const AuthProvider = ({ children }) => {
   }, []);
 
   const register = useCallback(async (name, email, password) => {
-    await api.post('/auth/register', { name, email, password });
-    const res = await api.post('/auth/login', { email, password });
-    setUser(res.data.user);
-    return res.data.user;
+    const registrationRes = await api.post('/auth/register', { name, email, password });
+    const registration = registrationRes.data || {};
+
+    if (registration.code === 'VERIFICATION_RESENT' || registration.code === 'VERIFICATION_COOLDOWN') {
+      return { user: null, registration };
+    }
+
+    try {
+      const res = await api.post('/auth/login', { email, password });
+      setUser(res.data.user);
+      return { user: res.data.user, registration };
+    } catch (loginError) {
+      return { user: null, registration, loginError };
+    }
+  }, []);
+
+  const resendVerification = useCallback(async (email) => {
+    const res = await api.post('/auth/resend-verification', { email });
+    return res.data;
   }, []);
 
   const logout = useCallback(async () => {
@@ -50,7 +65,7 @@ export const AuthProvider = ({ children }) => {
     }
   }, []);
 
-  const value = { user, loading, login, register, logout, refresh };
+  const value = { user, loading, login, register, resendVerification, logout, refresh };
 
   return <AuthContext.Provider value={value}>{children}</AuthContext.Provider>;
 };

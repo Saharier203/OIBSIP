@@ -9,7 +9,20 @@ import Order, {
 import Pizza from '../Models/Pizza.js';
 import InventoryItem from '../Models/InventoryItem.js';
 import { requireAuth, requireCustomer } from '../middleware/auth.js';
-import { razorpayService, PaymentConfigError } from '../Services/razorpayService.js';
+import { restoreIngredientStock } from '../Services/orderStock.js';
+import { getPaymentProvider } from '../Services/payments/index.js';
+import {
+  PaymentConfigError,
+  PaymentGatewayError,
+  PaymentVerificationError,
+} from '../Services/payments/provider.js';
+import {
+  getProviderOrderId,
+  getProviderPaymentId,
+  getStoredProviderOrderFilter,
+  setProviderIdFields,
+} from '../Services/payments/orderFields.js';
+import { paymentPatchForOutcome } from '../Services/payments/outcome.js';
 
 const router = express.Router();
 
@@ -17,6 +30,7 @@ router.use(requireAuth, requireCustomer);
 
 const PAYMENT_CURRENCY = 'INR';
 const MIN_PAYMENT_AMOUNT = 100;
+const CUSTOMER_CANCELLABLE_PAYMENT_STATUSES = ['pending', 'failed'];
 
 class OrderError extends Error {
   constructor(status, message) {
@@ -118,20 +132,75 @@ function payablePaymentStatusFilter() {
   };
 }
 
-function checkoutInfo(order, keyId, user) {
+function uninitializedPaymentFilter() {
+  return {
+    $and: [
+      { $or: [{ providerOrderId: null }, { providerOrderId: { $exists: false } }] },
+      { $or: [{ razorpayOrderId: null }, { razorpayOrderId: { $exists: false } }] },
+    ],
+  };
+}
+
+function paymentIsInitialized(order) {
+  return Boolean(
+    getProviderOrderId(order) && order.paymentAmount && order.paymentCurrency
+  );
+}
+
+function customerCancellationError(order) {
+  if (order.status === 'cancelled') {
+    return 'Order is already cancelled';
+  }
+  if (order.status !== 'placed') {
+    return 'Orders that have started preparation cannot be cancelled';
+  }
+  if (order.paymentStatus === 'paid') {
+    return 'Paid orders cannot be cancelled here. Please contact support for a refund.';
+  }
+  if (order.paymentStatus === 'refunded') {
+    return 'This order payment has already been refunded';
+  }
+  if (!CUSTOMER_CANCELLABLE_PAYMENT_STATUSES.includes(order.paymentStatus || 'pending')) {
+    return 'This order cannot be cancelled at its current payment stage';
+  }
+  if (order.refundStatus && order.refundStatus !== 'none') {
+    return 'A refund is already in progress for this order';
+  }
+  if (order.paidAt || getProviderPaymentId(order)) {
+    return 'This order has a recorded payment. Please contact support to cancel it safely.';
+  }
+  return null;
+}
+
+function checkoutInfo(provider, order, user) {
   return {
     appOrderId: order._id,
-    key: keyId,
+    provider: provider.name,
     amount: order.paymentAmount,
     currency: order.paymentCurrency,
-    order_id: order.razorpayOrderId,
-    name: process.env.FROM_NAME || 'Pizza Delivery',
-    description: `Pizza order ${order._id}`,
-    prefill: {
-      name: user.name,
-      email: user.email,
-    },
     paymentStatus: order.paymentStatus || 'pending',
+    ...provider.buildCheckoutInfo({ order, user }),
+  };
+}
+
+function paymentRequestDetails(req) {
+  const body = req.body || {};
+  return {
+    providerOrderId:
+      body.providerOrderId ??
+      body.razorpayOrderId ??
+      body.razorpay_order_id ??
+      body.mockOrderId,
+    providerPaymentId:
+      body.providerPaymentId ??
+      body.razorpayPaymentId ??
+      body.razorpay_payment_id ??
+      body.mockPaymentId,
+    signature:
+      body.signature ??
+      body.razorpaySignature ??
+      body.razorpay_signature ??
+      body.mockSignature,
   };
 }
 
@@ -275,44 +344,130 @@ router.post('/', async (req, res) => {
   }
 });
 
+router.post('/:id/cancel', async (req, res) => {
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ error: 'Invalid order id' });
+  }
+
+  let session;
+  try {
+    session = await mongoose.startSession();
+
+    const cancelled = await session.withTransaction(async () => {
+      const order = await Order.findOne({ _id: id, customer: req.user._id }).session(session);
+      if (!order) {
+        throw new OrderError(404, 'Order not found');
+      }
+
+      const cancellationError = customerCancellationError(order);
+      if (cancellationError) {
+        throw new OrderError(409, cancellationError);
+      }
+
+      const updated = await Order.findOneAndUpdate(
+        {
+          _id: order._id,
+          customer: req.user._id,
+          status: 'placed',
+          $and: [
+            {
+              $or: [
+                { paymentStatus: { $in: CUSTOMER_CANCELLABLE_PAYMENT_STATUSES } },
+                { paymentStatus: null },
+              ],
+            },
+            { providerPaymentId: null },
+            { razorpayPaymentId: null },
+            { paidAt: null },
+            { $or: [{ refundStatus: 'none' }, { refundStatus: null }] },
+          ],
+        },
+        { $set: { status: 'cancelled' } },
+        { returnDocument: 'after', session, runValidators: true }
+      );
+
+      if (!updated) {
+        throw new OrderError(409, 'Order state changed; please retry');
+      }
+
+      await restoreIngredientStock(
+        order,
+        session,
+        (status, message) => new OrderError(status, message)
+      );
+
+      return updated;
+    });
+
+    res.json(cancelled);
+  } catch (err) {
+    if (err instanceof OrderError) {
+      return res.status(err.status).json({ error: err.message });
+    }
+    if (err.name === 'ValidationError') {
+      return res.status(400).json({ error: 'Invalid order data' });
+    }
+    console.error('Order cancellation error:', err);
+    res.status(500).json({ error: 'Order could not be cancelled. Please try again.' });
+  } finally {
+    if (session) {
+      try {
+        await session.endSession();
+      } catch (err) {
+        console.error('Order cancellation session cleanup error:', err);
+      }
+    }
+  }
+});
+
 router.post('/:id/payment', async (req, res) => {
   const { id } = req.params;
   if (!mongoose.isValidObjectId(id)) {
     return res.status(400).json({ error: 'Invalid order id' });
   }
-  if (!razorpayService.isConfigured()) {
-    return res.status(503).json({ error: 'Payment service is not configured' });
+
+  let order;
+  try {
+    order = await Order.findOne({ _id: id, customer: req.user._id });
+  } catch (err) {
+    console.error('Payment initialization lookup error:', err);
+    return res.status(500).json({ error: 'Payment initialization failed' });
   }
 
-  let keyId;
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found' });
+  }
+  if (order.status === 'cancelled') {
+    return res.status(409).json({ error: 'Cancelled orders cannot be paid' });
+  }
+  if (order.paymentStatus === 'paid') {
+    return res.status(409).json({ error: 'Order is already paid' });
+  }
+  if (order.paymentStatus === 'refunded') {
+    return res.status(409).json({ error: 'Order payment was refunded' });
+  }
+
+  let provider;
   try {
-    keyId = razorpayService.getPublicKeyId();
+    provider = getPaymentProvider(order.paymentProvider || undefined);
   } catch (err) {
     if (err instanceof PaymentConfigError) {
       return res.status(503).json({ error: 'Payment service is not configured' });
     }
-    throw err;
+    console.error('Payment provider selection error:', err);
+    return res.status(500).json({ error: 'Payment initialization failed' });
+  }
+
+  if (!provider.isConfigured()) {
+    return res.status(503).json({ error: 'Payment service is not configured' });
   }
 
   try {
-    const order = await Order.findOne({ _id: id, customer: req.user._id });
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found' });
+    if (paymentIsInitialized(order)) {
+      return res.json(checkoutInfo(provider, order, req.user));
     }
-    if (order.status === 'cancelled') {
-      return res.status(409).json({ error: 'Cancelled orders cannot be paid' });
-    }
-    if (order.paymentStatus === 'paid') {
-      return res.status(409).json({ error: 'Order is already paid' });
-    }
-    if (order.paymentStatus === 'refunded') {
-      return res.status(409).json({ error: 'Order payment was refunded' });
-    }
-
-    if (order.razorpayOrderId && order.paymentAmount && order.paymentCurrency) {
-      return res.json(checkoutInfo(order, keyId, req.user));
-    }
-    if (order.razorpayOrderId || order.paymentAmount || order.paymentCurrency) {
+    if (getProviderOrderId(order) || order.paymentAmount || order.paymentCurrency) {
       return res.status(409).json({ error: 'Payment initialization is incomplete; please contact support' });
     }
 
@@ -321,9 +476,10 @@ router.post('/:id/payment', async (req, res) => {
       return res.status(400).json({ error: 'Order total is too low for online payment' });
     }
 
-    let razorpayOrder;
+    let created;
     try {
-      razorpayOrder = await razorpayService.createOrder({
+      created = await provider.createPayment({
+        order,
         amount,
         currency: PAYMENT_CURRENCY,
         receipt: `${order._id}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`,
@@ -336,17 +492,21 @@ router.post('/:id/payment', async (req, res) => {
       if (err instanceof PaymentConfigError) {
         return res.status(503).json({ error: 'Payment service is not configured' });
       }
-      console.error('Razorpay order creation error:', err);
+      if (err instanceof PaymentGatewayError) {
+        console.error('Payment provider order creation error:', err);
+        return res.status(err.status || 502).json({ error: 'Payment service unavailable' });
+      }
+      console.error('Payment provider order creation error:', err);
       return res.status(502).json({ error: 'Payment service unavailable' });
     }
 
     if (
-      !razorpayOrder ||
-      typeof razorpayOrder.id !== 'string' ||
-      Number(razorpayOrder.amount) !== amount ||
-      razorpayOrder.currency !== PAYMENT_CURRENCY
+      !created ||
+      typeof created.providerOrderId !== 'string' ||
+      Number(created.amount) !== amount ||
+      created.currency !== PAYMENT_CURRENCY
     ) {
-      console.error('Razorpay order response validation failed');
+      console.error('Payment provider order response validation failed');
       return res.status(502).json({ error: 'Payment service returned an invalid order' });
     }
 
@@ -357,15 +517,16 @@ router.post('/:id/payment', async (req, res) => {
           _id: order._id,
           customer: req.user._id,
           status: { $ne: 'cancelled' },
-          razorpayOrderId: null,
+          ...uninitializedPaymentFilter(),
           ...payablePaymentStatusFilter(),
         },
         {
           $set: {
             paymentStatus: 'pending',
-            razorpayOrderId: razorpayOrder.id,
+            paymentProvider: provider.name,
             paymentAmount: amount,
             paymentCurrency: PAYMENT_CURRENCY,
+            ...setProviderIdFields(provider.name, 'Order', created.providerOrderId),
           },
         },
         { returnDocument: 'after', runValidators: true }
@@ -389,19 +550,98 @@ router.post('/:id/payment', async (req, res) => {
       if (latest.paymentStatus === 'refunded') {
         return res.status(409).json({ error: 'Order payment was refunded' });
       }
-      if (latest.razorpayOrderId && latest.paymentAmount && latest.paymentCurrency) {
-        return res.json(checkoutInfo(latest, keyId, req.user));
+      if (paymentIsInitialized(latest)) {
+        let latestProvider;
+        try {
+          latestProvider = getPaymentProvider(latest.paymentProvider || provider.name);
+        } catch (err) {
+          if (err instanceof PaymentConfigError) {
+            return res.status(503).json({ error: 'Payment service is not configured' });
+          }
+          throw err;
+        }
+        return res.json(checkoutInfo(latestProvider, latest, req.user));
       }
       return res.status(409).json({ error: 'Payment initialization changed; please retry' });
     }
 
-    return res.status(201).json(checkoutInfo(updated, keyId, req.user));
+    return res.status(201).json(checkoutInfo(provider, updated, req.user));
   } catch (err) {
     if (err instanceof PaymentConfigError) {
       return res.status(503).json({ error: 'Payment service is not configured' });
     }
+    if (err instanceof PaymentVerificationError) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
     console.error('Payment initialization error:', err);
     return res.status(500).json({ error: 'Payment initialization failed' });
+  }
+});
+
+router.post('/:id/payment/mock/simulate', async (req, res) => {
+  if (process.env.NODE_ENV === 'production') {
+    return res.status(404).json({ error: 'Not found' });
+  }
+
+  const { id } = req.params;
+  if (!mongoose.isValidObjectId(id)) {
+    return res.status(400).json({ error: 'Invalid order id' });
+  }
+
+  let order;
+  try {
+    order = await Order.findOne({ _id: id, customer: req.user._id });
+  } catch (err) {
+    console.error('Mock payment lookup error:', err);
+    return res.status(500).json({ error: 'Mock payment failed' });
+  }
+
+  if (!order || order.paymentProvider !== 'mock') {
+    return res.status(404).json({ error: 'Not found' });
+  }
+  if (order.status === 'cancelled') {
+    return res.status(409).json({ error: 'Cancelled orders cannot be paid' });
+  }
+  if (order.paymentStatus === 'paid') {
+    return res.status(409).json({ error: 'Order is already paid' });
+  }
+  if (order.paymentStatus === 'refunded') {
+    return res.status(409).json({ error: 'Order payment was refunded' });
+  }
+
+  let provider;
+  try {
+    provider = getPaymentProvider('mock');
+  } catch (err) {
+    if (err instanceof PaymentConfigError) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    throw err;
+  }
+
+  const providerOrderId =
+    req.body?.mockOrderId ?? req.body?.providerOrderId ?? getProviderOrderId(order);
+  if (!providerOrderId) {
+    return res.status(409).json({ error: 'Payment has not been initialized for this order' });
+  }
+
+  try {
+    const callback = provider.simulate({
+      order,
+      providerOrderId,
+      scenario: req.body?.scenario,
+      token: req.body?.token,
+    });
+    return res.json({ provider: 'mock', outcome: callback.outcome, callback });
+  } catch (err) {
+    if (err instanceof PaymentConfigError) {
+      return res.status(404).json({ error: 'Not found' });
+    }
+    if (err instanceof PaymentVerificationError) {
+      return res.status(err.status || 400).json({ error: err.message });
+    }
+    console.error('Mock payment simulation error:', err);
+    return res.status(500).json({ error: 'Mock payment failed' });
   }
 });
 
@@ -411,38 +651,55 @@ router.post('/:id/payment/verify', async (req, res) => {
     return res.status(400).json({ error: 'Invalid order id' });
   }
 
-  const razorpayOrderId = req.body?.razorpayOrderId ?? req.body?.razorpay_order_id;
-  const razorpayPaymentId = req.body?.razorpayPaymentId ?? req.body?.razorpay_payment_id;
-  const razorpaySignature = req.body?.razorpaySignature ?? req.body?.razorpay_signature;
+  let order;
+  try {
+    order = await Order.findOne({ _id: id, customer: req.user._id });
+  } catch (err) {
+    console.error('Payment verification lookup error:', err);
+    return res.status(500).json({ error: 'Payment verification failed' });
+  }
 
-  if (
-    typeof razorpayOrderId !== 'string' ||
-    typeof razorpayPaymentId !== 'string' ||
-    typeof razorpaySignature !== 'string' ||
-    !razorpayOrderId.trim() ||
-    !razorpayPaymentId.trim() ||
-    !razorpaySignature.trim()
-  ) {
-    return res.status(400).json({
-      error: 'razorpayOrderId, razorpayPaymentId and razorpaySignature are required',
-    });
+  if (!order) {
+    return res.status(404).json({ error: 'Order not found' });
   }
-  if (!/^[0-9a-f]{64}$/i.test(razorpaySignature)) {
-    return res.status(400).json({ error: 'Invalid payment signature' });
+
+  let provider;
+  try {
+    provider = getPaymentProvider(order.paymentProvider || 'razorpay');
+  } catch (err) {
+    if (err instanceof PaymentConfigError) {
+      return res.status(503).json({ error: 'Payment service is not configured' });
+    }
+    console.error('Payment provider selection error:', err);
+    return res.status(500).json({ error: 'Payment verification failed' });
   }
-  if (!razorpayService.isConfigured()) {
+
+  if (!provider.isConfigured()) {
     return res.status(503).json({ error: 'Payment service is not configured' });
   }
 
+  const callback = paymentRequestDetails(req);
+  if (
+    typeof callback.providerOrderId !== 'string' ||
+    typeof callback.providerPaymentId !== 'string' ||
+    typeof callback.signature !== 'string' ||
+    !callback.providerOrderId.trim() ||
+    !callback.providerPaymentId.trim() ||
+    !callback.signature.trim()
+  ) {
+    return res.status(400).json({
+      error: `${provider.name} payment details are required`,
+    });
+  }
+
   try {
-    const order = await Order.findOne({ _id: id, customer: req.user._id });
-    if (!order) {
-      return res.status(404).json({ error: 'Order not found' });
-    }
+    const storedProviderOrderId = getProviderOrderId(order);
+    const storedProviderPaymentId = getProviderPaymentId(order);
+
     if (order.paymentStatus === 'paid') {
       if (
-        order.razorpayOrderId === razorpayOrderId &&
-        order.razorpayPaymentId === razorpayPaymentId
+        storedProviderOrderId === callback.providerOrderId &&
+        storedProviderPaymentId === callback.providerPaymentId
       ) {
         return res.json({ order, alreadyPaid: true });
       }
@@ -454,78 +711,84 @@ router.post('/:id/payment/verify', async (req, res) => {
     if (order.status === 'cancelled') {
       return res.status(409).json({ error: 'Cancelled orders cannot be paid' });
     }
-    if (!order.razorpayOrderId || !order.paymentAmount || !order.paymentCurrency) {
+    if (!paymentIsInitialized(order)) {
       return res.status(409).json({ error: 'Payment has not been initialized for this order' });
     }
-    if (order.razorpayOrderId !== razorpayOrderId) {
-      return res.status(400).json({ error: 'Razorpay order does not match this order' });
+    if (storedProviderOrderId !== callback.providerOrderId) {
+      return res.status(400).json({ error: 'Payment order does not match this order' });
     }
 
-    let signatureValid;
+    let verification;
     try {
-      signatureValid = razorpayService.verifySignature({
-        razorpayOrderId,
-        razorpayPaymentId,
-        razorpaySignature,
-      });
+      verification = await provider.verifyPayment({ order, callback });
     } catch (err) {
       if (err instanceof PaymentConfigError) {
         return res.status(503).json({ error: 'Payment service is not configured' });
       }
-      throw err;
-    }
-    if (!signatureValid) {
-      return res.status(400).json({ error: 'Invalid payment signature' });
-    }
-
-    let payment;
-    try {
-      payment = await razorpayService.fetchPayment(razorpayPaymentId);
-    } catch (err) {
-      if (err instanceof PaymentConfigError) {
-        return res.status(503).json({ error: 'Payment service is not configured' });
+      if (err instanceof PaymentVerificationError) {
+        return res.status(err.status || 400).json({ error: err.message });
       }
-      console.error('Razorpay payment fetch error:', err);
-      const statusCode = err?.statusCode ?? err?.status_code;
-      if (statusCode === 400 || statusCode === 404) {
-        return res.status(400).json({ error: 'Payment could not be verified' });
+      if (err instanceof PaymentGatewayError) {
+        console.error('Payment verification service error:', err);
+        return res.status(err.status || 502).json({ error: 'Payment verification service unavailable' });
       }
+      console.error('Payment verification service error:', err);
       return res.status(502).json({ error: 'Payment verification service unavailable' });
     }
 
-    const matchesOrder = (candidate) =>
-      candidate &&
-      candidate.id === razorpayPaymentId &&
-      candidate.order_id === order.razorpayOrderId &&
-      Number(candidate.amount) === order.paymentAmount &&
-      candidate.currency === order.paymentCurrency;
+    const patch = paymentPatchForOutcome(verification);
 
-    if (!matchesOrder(payment)) {
-      return res.status(400).json({ error: 'Payment details do not match this order' });
+    if (!patch) {
+      return res.status(409).json({
+        error: 'Payment was cancelled',
+        outcome: 'cancelled',
+        order,
+      });
     }
 
-    if (payment.status === 'authorized') {
+    if (patch.paymentStatus === 'failed') {
+      let failedOrder;
       try {
-        payment = await razorpayService.capturePayment(
-          payment.id,
-          payment.amount,
-          payment.currency
+        failedOrder = await Order.findOneAndUpdate(
+          {
+            _id: order._id,
+            customer: req.user._id,
+            status: { $ne: 'cancelled' },
+            ...payablePaymentStatusFilter(),
+          },
+          { $set: patch },
+          { returnDocument: 'after', runValidators: true }
         );
       } catch (err) {
-        if (err instanceof PaymentConfigError) {
-          return res.status(503).json({ error: 'Payment service is not configured' });
+        console.error('Payment failure recording error:', err);
+        return res.status(500).json({ error: 'Payment failure could not be recorded. Please retry.' });
+      }
+
+      if (!failedOrder) {
+        const latest = await Order.findOne({ _id: id, customer: req.user._id });
+        if (!latest) {
+          return res.status(404).json({ error: 'Order not found' });
         }
-        console.error('Razorpay payment capture error:', err);
-        return res.status(502).json({ error: 'Payment could not be captured. Please retry verification.' });
+        if (latest.paymentStatus === 'paid') {
+          return res.status(409).json({ error: 'Order is already paid' });
+        }
+        if (latest.status === 'cancelled') {
+          return res.status(409).json({ error: 'Cancelled orders cannot be paid' });
+        }
+        return res.status(409).json({ error: 'Order payment state changed; please retry' });
       }
-      if (!matchesOrder(payment)) {
-        return res.status(400).json({ error: 'Payment details do not match this order' });
-      }
+
+      return res.status(402).json({
+        error: 'Payment failed',
+        outcome: 'failed',
+        order: failedOrder,
+      });
     }
 
-    if (payment.status !== 'captured' || payment.captured === false) {
-      return res.status(400).json({ error: 'Payment is not captured' });
-    }
+    Object.assign(
+      patch,
+      setProviderIdFields(provider.name, 'Payment', verification.providerPaymentId)
+    );
 
     let updated;
     try {
@@ -534,16 +797,10 @@ router.post('/:id/payment/verify', async (req, res) => {
           _id: order._id,
           customer: req.user._id,
           status: { $ne: 'cancelled' },
-          razorpayOrderId: order.razorpayOrderId,
+          ...getStoredProviderOrderFilter(order),
           ...payablePaymentStatusFilter(),
         },
-        {
-          $set: {
-            paymentStatus: 'paid',
-            razorpayPaymentId,
-            paidAt: new Date(),
-          },
-        },
+        { $set: patch },
         { returnDocument: 'after', runValidators: true }
       );
     } catch (err) {
@@ -560,8 +817,8 @@ router.post('/:id/payment/verify', async (req, res) => {
       }
       if (
         latest.paymentStatus === 'paid' &&
-        latest.razorpayOrderId === razorpayOrderId &&
-        latest.razorpayPaymentId === razorpayPaymentId
+        getProviderOrderId(latest) === callback.providerOrderId &&
+        getProviderPaymentId(latest) === callback.providerPaymentId
       ) {
         return res.json({ order: latest, alreadyPaid: true });
       }
@@ -578,6 +835,9 @@ router.post('/:id/payment/verify', async (req, res) => {
   } catch (err) {
     if (err instanceof PaymentConfigError) {
       return res.status(503).json({ error: 'Payment service is not configured' });
+    }
+    if (err instanceof PaymentVerificationError) {
+      return res.status(err.status || 400).json({ error: err.message });
     }
     console.error('Payment verification error:', err);
     return res.status(500).json({ error: 'Payment verification failed' });

@@ -1,11 +1,17 @@
 import nodemailer from 'nodemailer';
 
 const isDev = process.env.NODE_ENV !== 'production';
+const transportTimeouts = {
+  connectionTimeout: 10000,
+  greetingTimeout: 10000,
+  socketTimeout: 15000,
+};
 
 // If SMTP credentials are provided via env, use them;
 let transporter;
 if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
   transporter = nodemailer.createTransport({
+    ...transportTimeouts,
     host: process.env.SMTP_HOST,
     port: Number(process.env.SMTP_PORT) || 587,
     auth: {
@@ -17,7 +23,7 @@ if (process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS) {
   // Ethereal test account will be created lazily
   transporter = null;
 } else {
-  throw new Error('SMTP credentials required for production email sending');
+  transporter = null;
 }
 
 // Lazy creation of Ethereal transporter if needed
@@ -26,6 +32,7 @@ async function getTransporter() {
   if (isDev) {
     const testAccount = await nodemailer.createTestAccount();
     transporter = nodemailer.createTransport({
+      ...transportTimeouts,
       host: testAccount.smtp.host,
       port: testAccount.smtp.port,
       auth: {
@@ -42,8 +49,7 @@ async function getTransporter() {
 export async function sendEmail({ to, subject, html }) {
   const tr = await getTransporter();
   if (!tr) {
-    console.error('Email transporter not configured; skipping sendEmail');
-    return;
+    throw new Error('Email transporter is not configured');
   }
   const info = await tr.sendMail({
     from: `"Pizza Delivery" <${process.env.FROM_EMAIL || 'no-reply@pizzadelivery.local'}>`,

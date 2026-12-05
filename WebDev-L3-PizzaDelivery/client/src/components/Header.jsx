@@ -1,8 +1,28 @@
-import { Link, useNavigate } from 'react-router-dom';
+import { Link, NavLink, useNavigate } from 'react-router-dom';
+import {
+  ChefHat,
+  House,
+  LogIn,
+  LogOut,
+  Pizza,
+  Receipt,
+  ShieldCheck,
+  ShoppingCart,
+  User,
+  UserPlus,
+  UtensilsCrossed,
+} from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { useCart } from '../context/CartContext';
+
+const navClass = ({ isActive }) =>
+  `inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 transition-colors ${
+    isActive ? 'bg-white/15 text-white' : 'text-white/90 hover:bg-white/10'
+  }`;
 
 const Header = () => {
   const { user, loading, logout } = useAuth();
+  const { count } = useCart();
   const navigate = useNavigate();
 
   const handleLogout = async () => {
@@ -11,50 +31,98 @@ const Header = () => {
   };
 
   return (
-    <header className="bg-primary text-white py-4 shadow-md sticky top-0 z-50">
-      <div className="max-w-7xl mx-auto px-4 flex flex-wrap items-center justify-between gap-4">
-        <Link to="/" className="flex items-center gap-2 text-xl font-bold">
-          <span className="text-2xl">🍕</span>
-          <span>Pizza Delivery</span>
+    <header className="bg-primary text-white shadow-sm sticky top-0 z-50">
+      <div className="max-w-7xl mx-auto px-4 py-3 flex flex-wrap items-center justify-between gap-3">
+        <Link to="/" className="flex items-center gap-2.5 text-xl font-bold">
+          <span className="flex h-10 w-10 items-center justify-center rounded-full bg-white/15">
+            <Pizza className="h-6 w-6" strokeWidth={1.8} aria-hidden="true" />
+          </span>
+          <span className="leading-tight">Pizza Delivery</span>
         </Link>
 
-        <nav>
-          <ul className="flex items-center gap-6 text-sm font-medium">
+        <nav aria-label="Main navigation">
+          <ul className="flex flex-wrap items-center justify-center gap-1 text-sm font-medium">
             <li>
-              <Link to="/" className="hover:opacity-80">Home</Link>
+              <NavLink to="/" className={navClass} end>
+                <House className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                Home
+              </NavLink>
             </li>
             <li>
-              <Link to="/menu" className="hover:opacity-80">Menu</Link>
+              <NavLink to="/menu" className={navClass}>
+                <UtensilsCrossed className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                Menu
+              </NavLink>
             </li>
             <li>
-              <Link to="/cart" className="hover:opacity-80">Cart</Link>
+              <NavLink to="/build" className={navClass}>
+                <ChefHat className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                Build
+              </NavLink>
+            </li>
+            <li>
+              <NavLink to="/cart" className={navClass}>
+                <ShoppingCart className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                Cart
+                {count > 0 && (
+                  <span
+                    className="inline-flex items-center justify-center min-w-5 h-5 px-1.5 rounded-full bg-accent text-charcoal text-xs font-bold"
+                    aria-label={`${count} item${count === 1 ? '' : 's'} in cart`}
+                  >
+                    {count}
+                  </span>
+                )}
+              </NavLink>
             </li>
           </ul>
         </nav>
 
-        <div className="flex items-center gap-3 text-sm">
+        <div className="flex flex-wrap items-center gap-2 text-sm">
           {loading ? null : user ? (
             <>
-              <span className="font-medium">Hi, {user.name || user.email}</span>
-              <Link to="/orders/my" className="underline hover:opacity-80">
-                My Orders
-              </Link>
+              <span className="inline-flex max-w-45 items-center gap-1.5 font-medium">
+                <User className="h-4 w-4 shrink-0" strokeWidth={1.8} aria-hidden="true" />
+                <span className="truncate">Hi, {user.name || user.email}</span>
+              </span>
+              {user.role === 'admin' ? (
+                <Link
+                  to="/admin/orders"
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 hover:bg-white/10 transition-colors"
+                >
+                  <ShieldCheck className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                  Admin Panel
+                </Link>
+              ) : (
+                <Link
+                  to="/orders/my"
+                  className="inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 hover:bg-white/10 transition-colors"
+                >
+                  <Receipt className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
+                  My Orders
+                </Link>
+              )}
               <button
                 onClick={handleLogout}
-                className="bg-white/20 px-3 py-1.5 rounded-full hover:bg-white/30 transition-colors"
+                className="inline-flex items-center gap-1.5 bg-white/20 px-3 py-1.5 rounded-full hover:bg-white/30 transition-colors"
               >
+                <LogOut className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
                 Logout
               </button>
             </>
           ) : (
             <>
-              <Link to="/login" className="px-4 py-1.5 rounded-full hover:bg-white/20 transition-colors">
+              <Link
+                to="/login"
+                className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-full hover:bg-white/20 transition-colors"
+              >
+                <LogIn className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
                 Login
               </Link>
               <Link
                 to="/register"
-                className="bg-white text-primary font-semibold px-4 py-1.5 rounded-full hover:bg-white/90 transition-colors"
+                className="inline-flex items-center gap-1.5 bg-white text-primary font-semibold px-4 py-1.5 rounded-full hover:bg-white/90 transition-colors"
               >
+                <UserPlus className="h-4 w-4" strokeWidth={1.8} aria-hidden="true" />
                 Register
               </Link>
             </>
